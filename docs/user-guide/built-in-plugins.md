@@ -64,7 +64,7 @@
 | 探索雷达（Radar） | `carolbicsi.radar` | CarolBicsi | 小地图、探索目标、观察名单、本地快照与 `.capture` 录像回放 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
-| 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 | 用游戏自带血量锁把敌对怪物压在一滴血，含快捷键、刷新间隔与 BOSS/变体筛选 |
+| 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 / yandifei | 用游戏自带的锁血元素把敌对怪物压在最后一点血，BOSS 保持 1%、奇波保持 1 滴血，可按类别开关 |
 | 部件显隐（Parts Hide） | `cabbird.parts-hide` | Nemophila | 通用角色配件显隐编辑：按骨骼权重自动划分部件组（旧 101029 造型沿用离线精确分组表），列表选件、按钮隐藏/显示与一键重置，每个角色装扮自动保存隐藏状态 |
 
 ## 作者与移植来源
@@ -824,18 +824,19 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 ## 保留一滴血（Keep One HP）
 
-用游戏自带的血量锁（`AliveProperty.AddLockHpData`，下限为最大血量的万分之一）把敌对怪物压在最后一点血上，
+用游戏自带的锁血元素（`LockHpElement`，配置 `601500101`）把敌对怪物压在最后一点血上，
 不拦截伤害也不改写伤害数值。锁挂在目标身上，因此任何来源的伤害都不会致死：本机攻击、队友攻击，
 以及怪物之间的伤害同样生效；插件本身不造成任何伤害。
 
+地板按类别区分：BOSS 为总血量的 1%，特殊奇波与普通奇波为 1 滴血（总血量的万分之一）。
 只处理敌对怪物（`EEntityType.Monster` / `KiBoMonster` / `KiBoBoss` 且 `ECampType.Monster` / `Monster2`），
-多管血敌人按总血量加锁。目标离开、身份变化或不再满足筛选条件时释放对应的锁；
+多管血敌人按总血量加锁。目标离开、身份变化或不再满足开关条件时，插件解除该目标身上的锁并回收对应元素；
 关闭窗口内的开关、停用插件或卸载都会立即释放全部锁。
 
-窗口提供启用、刷新间隔、三个分类开关与快捷键绑定。刷新间隔 10–5000 毫秒，默认 300，间隔越小扫描越频繁。
-三个分类开关分别是 BOSS、稀有变体（异色 / 闪光 / 闪光异色 / 星彩 / 闪光星彩）与普通奇波，默认全部开启；
-BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypeParam`（`EMonsterSpecialType`），
-字段不可用时只跳过该目标，不影响其余目标。开关、刷新间隔与分类会持久化，快捷键绑定也保存在插件配置里，
+窗口提供启用与三个分类开关，分别为 BOSS、特殊奇波（稀有 / 闪光 / 异色 / 星彩）与普通奇波，默认全部关闭。
+BOSS 按 `EEntityType.KiBoBoss` 或 `EMonsterType.BOSS` 判定；特殊奇波读取 `MonsterData.SpecialTypeParam`
+（`EMonsterSpecialType`）、`IsFlash`、`ColorfulId` 与 `SpecialParam`，稀有物种（星云伊欧、绒心布里尼）按 `petId` 识别。
+字段不可用时按普通奇波处理，不影响其余目标。开关会持久化，快捷键绑定也保存在插件配置里，
 窗口状态由宿主保存。开关状态变化时插件会发一条宿主通知，便于确认快捷键是否生效。
 
 > [!WARNING]

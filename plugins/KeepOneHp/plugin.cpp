@@ -3,12 +3,19 @@
 // Implementation: inject the game's own HP-lock element (LockHpElement, config
 // 601500101) onto each enabled-category target. The element's Execute() calls
 // AliveProperty.AddLockHpData on the target, so the lock belongs to the target
-// and every damage source keeps it alive. Unlock reads the element's own lock id
-// (m_lockHpId @0x240) and calls AliveProperty.RemoveLockHpData.
+// and every damage source keeps it alive. Release tears the element down the way
+// the game does when it expires -- RemoveLockHpData on the element's own lock id,
+// then OnReset_Internal -- and finally frees it from AliveElementSystem, so no
+// element survives to re-clamp a target that was supposed to be released.
 //
 // The lock band is in ten-thousandths of maximum HP. BOSS floor = 100 (1%),
 // normal/special floor = 1 (one unit). No player buff, no hooks, no death
 // interception -- the element is the whole mechanism.
+//
+// Every managed field is read through Runtime::TryField/Read, which resolves the
+// offset from metadata and rejects a field that does not fit its declaring class.
+// There is no hard-coded object offset left: those silently corrupt memory after
+// a game update, and an unchecked one reads out of bounds on a surprise element.
 
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/plugin_support/native_runtime.hpp"
@@ -63,6 +70,11 @@ constexpr const char* kMonsterType = "Lens.Gameplay.Modules.BigWorld.EMonsterTyp
 constexpr const char* kMonsters =
     "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>";
 constexpr const char* kInt = "System.Int32";
+constexpr const char* kElementSystem = "Lens.Gameplay.Modules.BigWorld.AliveElementSystem";
+constexpr const char* kElementBase = "Lens.Gameplay.Modules.BigWorld.BaseElement";
+constexpr const char* kLockElement = "Lens.Gameplay.Modules.BigWorld.LockHpElement";
+constexpr const char* kAddElement = "Lens.Gameplay.Modules.BigWorld.AddElementStruct";
+constexpr const char* kUInt64 = "System.UInt64";
 
 // HP lock band in ten-thousandths of the maximum HP.
 constexpr std::int32_t kFloor = 1;         // normal/special: one unit
@@ -70,14 +82,22 @@ constexpr std::int32_t kBossFloor = 100;   // BOSS: 1%
 constexpr std::int32_t kCeiling = 10000;
 // The lock element that carries the whole mechanism.
 constexpr std::int32_t kTargetLockConfigId = 601500101;
+// Lifetime written into AddElementStruct.duration. DEFAULT.duration is 0, which
+// makes the element reset the instant it is created, so a finite lifetime is
+// required. It stays bounded so an element orphaned by a crash lapses instead of
+// pinning a target forever; a normal release frees it long before that.
+constexpr float kElementDuration = 3600.0f;
 // Re-run the scan (and injection/removal) this often. The element is permanent,
 // so this only needs to refresh newly spawned / declassified targets.
 constexpr auto kPassInterval = std::chrono::milliseconds(300);
 // Per-target injection cooldown so an element is never re-created every pass.
 constexpr auto kInjectCooldown = std::chrono::seconds(15);
+// Log-once keys carry entity ids, so an endless session would grow the set
+// without bound. Past this many distinct keys it rotates.
+constexpr std::size_t kLoggedKeys = 4096;
 
 struct Settings {
-    int enabled{1};
+    int enabled{0};   // fail-closed: a fresh install never injects on its own
     int boss{1};
     int rare{1};
     int normal{1};
@@ -137,6 +157,20 @@ std::map<std::int32_t, Clock::time_point> g_inject_cooldown;
 CabbirdStatusV1 Status(std::uint32_t code) { return {code, 0, {}}; }
 CabbirdStatusV1 Success() { return Status(CABBIRD_STATUS_V1_OK); }
 bool Succeeded(CabbirdStatusV1 s) { return s.code == CABBIRD_STATUS_V1_OK; }
+// V2 admission already guarantees every entry, but the callback receives a raw
+// table and dereferences it directly, so the pointers actually used are re-checked.
+bool ApiReady(const CabbirdIl2CppApiV2* api) {
+    return api != nullptr && api->struct_size >= sizeof(*api) && api->api_version == 2 &&
+        api->v1.il2cpp_class_from_name && api->v1.il2cpp_class_get_parent &&
+        api->v1.il2cpp_class_get_type && api->v1.il2cpp_class_get_field_from_name &&
+        api->v1.il2cpp_field_get_type && api->v1.il2cpp_field_get_value &&
+        api->v1.il2cpp_field_static_get_value && api->v1.il2cpp_field_get_flags &&
+        api->v1.il2cpp_object_get_class && api->v1.il2cpp_runtime_invoke &&
+        api->v1.il2cpp_class_get_method_from_name && api->v1.il2cpp_class_is_assignable_from &&
+        api->il2cpp_field_get_offset && api->il2cpp_class_value_size &&
+        api->il2cpp_class_instance_size &&
+        api->il2cpp_class_from_type && api->il2cpp_class_is_valuetype;
+}
 void Publish(const char* key, const char* fallback, std::string_view detail = {}) {
     try {
         const std::string_view values[]{detail};
@@ -166,6 +200,7 @@ void LogOnce(std::uint64_t key, const std::string& message) {
     try {
         std::scoped_lock guard(g_log_mutex);
         if (!g_logged.insert(key).second) return;
+        if (g_logged.size() > kLoggedKeys) g_logged.clear();
         if (g_core && g_core->log)
             g_core->log(g_core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
     } catch (...) {}
@@ -249,15 +284,11 @@ struct VariantSignals {
     bool flash{};
     std::int32_t colorful{};    // ColorfulId
     std::int32_t specialParam{};// SpecialParam (special colour)
-    bool special_read{};
 };
 VariantSignals ReadVariantSignals(Runtime& r, Object* data) {
     VariantSignals out{};
     // SpecialTypeParam is an enum; reading it as Int32 throws.
-    try {
-        out.special = Get<std::int32_t>(r, data, "SpecialTypeParam", kSpecialType);
-        out.special_read = true;
-    } catch (...) {}
+    try { out.special = Get<std::int32_t>(r, data, "SpecialTypeParam", kSpecialType); } catch (...) {}
     try { out.flash = Get<bool>(r, data, "IsFlash", "System.Boolean"); } catch (...) {}
     try {
         out.colorful = Get<std::int32_t>(r, data, "ColorfulId", kInt);
@@ -271,9 +302,7 @@ VariantSignals ReadVariantSignals(Runtime& r, Object* data) {
     return out;
 }
 bool LooksSpecial(const VariantSignals& s) {
-    if (s.special >= 1 && s.special <= 5) return true;
-    if (s.special != 0) return true;
-    return s.flash || s.colorful > 0 || s.specialParam > 0;
+    return s.special != 0 || s.flash || s.colorful > 0 || s.specialParam > 0;
 }
 // petId of the species. MonsterData.get_config() returns Azur.Gameplay.Table.TDEnemy.
 std::int32_t PetIdOf(Runtime& r, Object* data) {
@@ -320,131 +349,279 @@ void RemoveLock(Runtime& r, Object* property, std::int32_t id) {
         property, {&value});
 }
 
-// Remove every 601500101 lock from ONE target. FreeElementByConfigID only works
-// on the player; for a monster the effective unlock is RemoveLockHpData(lockId).
-void ReleaseTargetLock(Runtime& r, Object* data, std::int32_t entity) {
+// ---------------------------------------------------------------------------
+// Lock elements
+//
+// The element is located through the game's own element system instead of by
+// walking element lists and poking object memory:
+//   HasElement(handle, configId, out unique) -> present, plus the id that the
+//                                               game's FreeElement takes
+//   GetExistByUniqueId(unique)               -> the element instance
+// Every field read goes through Runtime::TryField/Read, which resolves the offset
+// from metadata and refuses a field that does not fit its declaring class.
+// ---------------------------------------------------------------------------
+
+constexpr const char* kLowPercent = "m_lowPercent";
+constexpr const char* kHighPercent = "m_highPercent";
+constexpr const char* kLockHpId = "m_lockHpId";
+
+// Unique id of the target's 601500101 element, or 0 when it carries none.
+bool HasElementSupported(Runtime& r) {
+    return r.TryMethod(kElementSystem, "HasElement", "System.Boolean",
+        {kHandle, kInt, "System.UInt64&"}, true) != nullptr;
+}
+std::uint64_t LockElementUnique(Runtime& r, Object* handle) {
+    if (handle == nullptr) return 0;
+    const auto* has = r.TryMethod(kElementSystem, "HasElement", "System.Boolean",
+        {kHandle, kInt, "System.UInt64&"}, true);
+    if (has == nullptr) return 0;
+    std::uint64_t unique = 0;
+    std::int32_t config = kTargetLockConfigId;
+    if (!r.Value<bool>(r.Invoke(has, nullptr, {handle, &config, &unique}))) return 0;
+    return unique;
+}
+
+Object* LockElementOf(Runtime& r, Object* elements, std::uint64_t unique) {
+    if (elements == nullptr || unique == 0) return nullptr;
+    const auto* by_id = r.TryMethod(ClassOf(r, elements), "GetExistByUniqueId", kElementBase,
+        {kUInt64}, false);
+    if (by_id == nullptr) return nullptr;
+    auto id = unique;
+    return r.Invoke(by_id, elements, {&id});
+}
+
+// Visits every LockHpElement the target carries. The class name filter plus the
+// checked field reads in ConfigureLockElement/TeardownLockElement mean an
+// unexpected element is skipped, never interpreted as one of ours.
+template <class Visit>
+void ForEachLockElement(Runtime& r, Object* elements, Visit&& visit) {
+    if (elements == nullptr) return;
+    for (const char* getter : {"get_existElements", "get_injectedElements"}) {
+        Object* list = nullptr;
+        try { list = r.Invoke(r.Method(ClassOf(r, elements), getter, "@ref"), elements); }
+        catch (...) { continue; }
+        for (auto* element : r.Items(list)) {
+            if (element == nullptr) continue;
+            try {
+                if (r.TypeName(element).find("LockHpElement") == std::string::npos) continue;
+            } catch (...) { continue; }
+            visit(element);
+        }
+    }
+}
+
+void FreeLockElement(Runtime& r, std::uint64_t unique) {
+    if (unique == 0) return;
+    const auto* free_one = r.TryMethod(kElementSystem, "FreeElement", "System.Void",
+        {kUInt64, kInt}, true);
+    if (free_one == nullptr) return;
+    auto id = unique;
+    std::int32_t config = kTargetLockConfigId;
+    r.Invoke(free_one, nullptr, {&id, &config});
+}
+
+// "Holding" means the target's own AliveProperty carries the floor we asked for.
+bool LockEngaged(Runtime& r, Object* data, std::int32_t floor) {
+    if (data == nullptr || floor <= 0) return false;
+    try {
+        auto* property = AlivePropertyOf(r, data);
+        if (property == nullptr) return false;
+        std::int32_t total = 0, bar = 0;
+        try { total = Get<std::int32_t>(r, property, "lockTotalHpPercent", kInt); } catch (...) {}
+        try { bar = Get<std::int32_t>(r, property, "lockHpPercent", kInt); } catch (...) {}
+        return total >= floor || bar >= floor;
+    } catch (...) { return false; }
+}
+
+struct Band { std::int32_t low{}, high{}; };
+Band StoredBand(Runtime& r, Object* element) {
+    Band band{};
+    try {
+        if (auto* field = r.TryField(kLockElement, kLowPercent, kInt))
+            band.low = r.Read<std::int32_t>(element, field);
+        if (auto* field = r.TryField(kLockElement, kHighPercent, kInt))
+            band.high = r.Read<std::int32_t>(element, field);
+    } catch (...) { return {}; }
+    return band;
+}
+
+// Writes the floor and runs Execute() only when the stored band differs: Execute
+// re-adds the lock every time, so repeating it resets the element for nothing.
+void ConfigureLockElement(Runtime& r, Object* element, std::int32_t floor) {
+    if (element == nullptr) return;
+    const auto band = StoredBand(r, element);
+    if (band.low == floor && band.high == kCeiling) return;
+    std::int32_t low = floor, high = kCeiling;
+    bool total = true;
+    r.Invoke(r.Method(ClassOf(r, element), "SetLockPercent", "System.Void",
+        {kInt, kInt, "System.Boolean"}), element, {&low, &high, &total});
+    r.Invoke(r.Method(ClassOf(r, element), "Execute", "System.Void"), element);
+}
+
+// Tears one element down exactly the way the game does when it expires, then
+// frees it from the element system. The lock id is read first because
+// OnReset_Internal clears the field it lives in.
+void TeardownLockElement(Runtime& r, Object* property, Object* element, std::uint64_t unique) {
+    if (element != nullptr) {
+        if (property != nullptr) {
+            try {
+                if (auto* field = r.TryField(kLockElement, kLockHpId, kInt)) {
+                    const auto lock_id = r.Read<std::int32_t>(element, field);
+                    if (lock_id > 0) RemoveLock(r, property, lock_id);
+                }
+            } catch (...) {}
+        }
+        // Reset the stored floor so a later Execute cannot re-clamp the target.
+        try {
+            std::int32_t low = 0, high = kCeiling;
+            bool total = true;
+            r.Invoke(r.Method(ClassOf(r, element), "SetLockPercent", "System.Void",
+                {kInt, kInt, "System.Boolean"}), element, {&low, &high, &total});
+        } catch (...) {}
+        try {
+            r.Invoke(r.Method(ClassOf(r, element), "OnReset_Internal", "System.Void"), element);
+        } catch (...) {}
+    }
+    try { FreeLockElement(r, unique); } catch (...) {}
+}
+
+// Remove every 601500101 lock from ONE target.
+void ReleaseTargetLock(Runtime& r, Object* handle, Object* data, std::int32_t entity) {
     try {
         auto* property = AlivePropertyOf(r, data);
         auto* elements = ElementPropertyOf(r, data);
-        if (elements != nullptr) {
-            for (const char* getter : {"get_existElements", "get_injectedElements"}) {
-                auto* list = r.Invoke(r.Method(ClassOf(r, elements), getter, "@ref"), elements);
-                for (auto* el : r.Items(list, 160)) {
-                    const auto name = r.View().TypeName(
-                        r.Api().v1.il2cpp_class_get_type(ClassOf(r, el)));
-                    if (name.find("LockHpElement") == std::string::npos) continue;
-                    const auto cfg = *reinterpret_cast<const std::int32_t*>(
-                        static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0xD8);
-                    if (cfg != kTargetLockConfigId) continue;
-                    if (property != nullptr) {
-                        const auto lock_id = *reinterpret_cast<const std::int32_t*>(
-                            static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0x240);
-                        if (lock_id > 0) RemoveLock(r, property, lock_id);
-                    }
-                }
+        const auto unique = LockElementUnique(r, handle);
+        if (unique != 0) {
+            // Freeing an element invalidates the instance, so the sweep below
+            // must not also touch it: tear down through the id and stop there.
+            if (auto* element = LockElementOf(r, elements, unique))
+                TeardownLockElement(r, property, element, unique);
+            else
+                FreeLockElement(r, unique);
+        } else if (!HasElementSupported(r)) {
+            // HasElement is not present on every build, so fall back to the
+            // target's own element lists. OnReset_Internal is the game's expiry
+            // path: it drops the lock id and clears the band.
+            ForEachLockElement(r, elements, [&](Object* element) {
+                try { TeardownLockElement(r, property, element, 0); } catch (...) {}
+            });
+        }
+        // The config-scoped free is the game's release path for the player; on a
+        // monster the element teardown above is what actually unlocks.
+        try {
+            const auto* release = r.TryMethod(kElementSystem, "FreeElementByConfigID",
+                "System.Void", {kInt, kInt}, true);
+            if (release != nullptr) {
+                std::int32_t config = kTargetLockConfigId, who = entity;
+                r.Invoke(release, nullptr, {&config, &who});
             }
-        }
-        auto* elementSystem = r.Class("Lens.Gameplay.Modules.BigWorld.AliveElementSystem");
-        if (elementSystem != nullptr) {
-            auto* release = r.Method(elementSystem, "FreeElementByConfigID", "System.Void",
-                {"System.Int32", "System.Int32"}, true);
-            std::int32_t cfg = kTargetLockConfigId, who = entity;
-            r.Invoke(release, nullptr, {&cfg, &who});
-        }
+        } catch (...) {}
     } catch (...) {}
 }
 
 bool InjectCooldownOk(std::int32_t entity) {
-    std::scoped_lock guard(g_inject_cooldown_mutex);
-    if (g_inject_cooldown.size() > 256) g_inject_cooldown.clear();
-    auto& last = g_inject_cooldown[entity];
     const auto now = Clock::now();
+    std::scoped_lock guard(g_inject_cooldown_mutex);
+    // Evict only what has expired: clearing the whole table let every target
+    // re-inject at once and left entries for entities that no longer exist.
+    for (auto it = g_inject_cooldown.begin(); it != g_inject_cooldown.end();) {
+        if (now - it->second >= kInjectCooldown) it = g_inject_cooldown.erase(it);
+        else ++it;
+    }
+    auto& last = g_inject_cooldown[entity];
     if (last != Clock::time_point{} && now - last < kInjectCooldown) return false;
     last = now;
     return true;
 }
 
-// Injects 601500101 onto `entity` (once) and configures its floor.
-void ApplyTargetLock(Runtime& r, Object* data, std::int32_t entity, Category category) {
+// Injects 601500101 onto `entity` through the game's own element system.
+void InjectLockElement(Runtime& r, std::int32_t entity) {
+    const auto& api = r.Api();
+    auto* elementClass = r.Class(kAddElement);
+    auto* verifyClass = r.Class("CustomBattleVerifyInfo");
+    if (elementClass == nullptr || verifyClass == nullptr) return;
+    std::uint32_t alignment{};
+    const auto elementSize = api.il2cpp_class_value_size(elementClass, &alignment);
+    const auto verifySize = api.il2cpp_class_value_size(verifyClass, &alignment);
+    if (elementSize <= 0 || elementSize > 0x400) return;
+    auto* defaults = api.v1.il2cpp_class_get_field_from_name(elementClass, "DEFAULT");
+    auto* verifyNull = api.v1.il2cpp_class_get_field_from_name(verifyClass, "s_null");
+    if (defaults == nullptr || verifyNull == nullptr) return;
+    std::vector<std::uint8_t> element(static_cast<std::size_t>(elementSize), 0);
+    std::vector<std::uint8_t> verify(
+        static_cast<std::size_t>(verifySize > 0 ? verifySize : 1), 0);
+    api.v1.il2cpp_field_static_get_value(defaults, element.data());
+    if (verifySize > 0) api.v1.il2cpp_field_static_get_value(verifyNull, verify.data());
+    // DEFAULT.duration is 0, which makes the element reset on creation. A static
+    // value-type field is copied without the object header, so the by-value
+    // offset is the metadata offset minus one header (two pointers).
+    if (auto* duration = r.TryField(kAddElement, "duration", "System.Single")) {
+        const auto offset = api.il2cpp_field_get_offset(duration);
+        constexpr std::size_t kHeader = 2 * sizeof(void*);
+        if (offset >= kHeader && offset - kHeader + sizeof(float) <= element.size()) {
+            float bounded = kElementDuration;
+            std::memcpy(element.data() + (offset - kHeader), &bounded, sizeof(bounded));
+        }
+    }
+    const auto* inject = r.TryMethod(kElementSystem, "InjectElement", "System.Void",
+        {kInt, kInt, kInt, kInt, kAddElement, "CustomBattleVerifyInfo",
+         "System.Collections.Generic.List<Protocal.Cs.AttributeEntry>", kInt,
+         "System.Collections.Generic.List<Protocal.Cs.BattleLinkNode>", kInt,
+         kUInt64, kInt}, true);
+    if (inject == nullptr) return;
+    std::int32_t config = kTargetLockConfigId;
+    std::int32_t zero = 0;
+    std::int32_t who = entity;
+    std::uint64_t generation = 0;
+    void* args[12] = {&config, &zero, &who, &who, element.data(), verify.data(), nullptr,
+                      &zero, nullptr, &zero, &generation, &zero};
+    r.Invoke(inject, nullptr, std::span<void* const>(args, 12));
+    LogOnce((static_cast<std::uint64_t>(entity) << 8) | 21,
+        "targetLock injected: entity=" + std::to_string(entity) +
+            " cfg=" + std::to_string(config));
+}
+
+// Injects (once) and configures the lock. Returns true only when the target is
+// actually holding, so a failed injection never counts as a locked target.
+bool ApplyTargetLock(Runtime& r, Object* handle, Object* data, std::int32_t entity,
+                     Category category) {
     const auto floor = FloorOf(category);
     auto* elements = ElementPropertyOf(r, data);
-    if (elements == nullptr) return;
-    // presence check
-    bool present = false;
-    auto* elementSystem = r.Class("Lens.Gameplay.Modules.BigWorld.AliveElementSystem");
-    for (const char* getter : {"get_existElements", "get_injectedElements"}) {
-        auto* list = r.Invoke(r.Method(ClassOf(r, elements), getter, "@ref"), elements);
-        for (auto* el : r.Items(list, 64)) {
-            const auto cfg = *reinterpret_cast<const std::int32_t*>(
-                static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0xD8);
-            if (cfg == kTargetLockConfigId) { present = true; break; }
+    if (elements == nullptr) return false;
+    // Fast path: the target already carries the floor we want.
+    if (LockEngaged(r, data, floor)) return true;
+    const auto configure = [&] {
+        const auto unique = LockElementUnique(r, handle);
+        if (unique != 0) {
+            ConfigureLockElement(r, LockElementOf(r, elements, unique), floor);
+            return;
         }
-        if (present) break;
-    }
-    if (!present && elementSystem != nullptr && InjectCooldownOk(entity)) {
-        auto* elementClass = r.Class("Lens.Gameplay.Modules.BigWorld.AddElementStruct");
-        auto* verifyClass = r.Class("CustomBattleVerifyInfo");
-        if (elementClass != nullptr && verifyClass != nullptr) {
-            std::uint32_t align{};
-            const auto elemSize = r.Api().il2cpp_class_value_size(elementClass, &align);
-            const auto verifySize = r.Api().il2cpp_class_value_size(verifyClass, &align);
-            auto* elemField = r.Api().v1.il2cpp_class_get_field_from_name(elementClass, "DEFAULT");
-            auto* verifyField = r.Api().v1.il2cpp_class_get_field_from_name(verifyClass, "s_null");
-            if (elemField != nullptr && verifyField != nullptr && elemSize > 0 && elemSize <= 0x400) {
-                std::vector<std::uint8_t> elem(elemSize, 0);
-                std::vector<std::uint8_t> verify(verifySize > 0 ? verifySize : 1, 0);
-                r.Api().v1.il2cpp_field_static_get_value(elemField, elem.data());
-                if (verifySize > 0)
-                    r.Api().v1.il2cpp_field_static_get_value(verifyField, verify.data());
-                // DEFAULT.duration is 0 -> the element would reset on creation.
-                // duration is a Single at by-value 0x60.
-                if (elem.size() >= 0x64) {
-                    const float long_duration = 1.0e9f;
-                    std::memcpy(elem.data() + 0x60, &long_duration, sizeof(long_duration));
-                }
-                auto* inject = r.Method(elementSystem, "InjectElement", "System.Void",
-                    {"System.Int32", "System.Int32", "System.Int32", "System.Int32",
-                     "Lens.Gameplay.Modules.BigWorld.AddElementStruct", "CustomBattleVerifyInfo",
-                     "System.Collections.Generic.List<Protocal.Cs.AttributeEntry>", "System.Int32",
-                     "System.Collections.Generic.List<Protocal.Cs.BattleLinkNode>", "System.Int32",
-                     "System.UInt64", "System.Int32"}, true);
-                std::int32_t config = kTargetLockConfigId;
-                std::int32_t zero = 0;
-                std::int32_t who = entity;
-                std::uint64_t g = 0;
-                void* args[12] = {&config, &zero, &who, &who,
-                                  elem.data(), verify.data(), nullptr,
-                                  &zero, nullptr, &zero, &g, &zero};
-                r.Invoke(inject, nullptr, std::span<void* const>(args, 12));
-                LogOnce((static_cast<std::uint64_t>(entity) << 8) | 21,
-                    "targetLock applied: entity=" + std::to_string(entity) +
-                        " cfg=" + std::to_string(config));
-            }
+        // Only sweep when the element id cannot be queried at all; otherwise a
+        // miss means "not there yet" and a foreign element must not be touched.
+        if (!HasElementSupported(r)) {
+            ForEachLockElement(r, elements, [&](Object* element) {
+                try { ConfigureLockElement(r, element, floor); } catch (...) {}
+            });
         }
+    };
+    configure();
+    if (LockEngaged(r, data, floor)) return true;
+    // Nothing is holding: either the element was never injected or it is spent.
+    // Clear whatever is there and inject again, rate-limited per target.
+    if (!InjectCooldownOk(entity)) return false;
+    const auto stale = LockElementUnique(r, handle);
+    auto* property = AlivePropertyOf(r, data);
+    if (stale != 0) {
+        if (auto* element = LockElementOf(r, elements, stale))
+            TeardownLockElement(r, property, element, stale);
+    } else if (!HasElementSupported(r)) {
+        ForEachLockElement(r, elements, [&](Object* element) {
+            try { TeardownLockElement(r, property, element, 0); } catch (...) {}
+        });
     }
-    // Configure every 601500101 LockHpElement on the target (only when the stored
-    // band differs, otherwise the repeated Execute keeps resetting the element).
-    for (const char* getter : {"get_existElements", "get_injectedElements"}) {
-        auto* list = r.Invoke(r.Method(ClassOf(r, elements), getter, "@ref"), elements);
-        for (auto* el : r.Items(list, 160)) {
-            const auto name = r.View().TypeName(
-                r.Api().v1.il2cpp_class_get_type(ClassOf(r, el)));
-            if (name.find("LockHpElement") == std::string::npos) continue;
-            const auto cfg = *reinterpret_cast<const std::int32_t*>(
-                static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0xD8);
-            if (cfg != kTargetLockConfigId) continue;
-            const auto cur_low = *reinterpret_cast<const std::int32_t*>(
-                static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0x234);
-            const auto cur_high = *reinterpret_cast<const std::int32_t*>(
-                static_cast<const std::uint8_t*>(static_cast<const void*>(el)) + 0x238);
-            if (cur_low == floor && cur_high == kCeiling) continue;
-            std::int32_t low = floor, high = kCeiling;
-            bool lock_total = true;
-            r.Invoke(r.Method(ClassOf(r, el), "SetLockPercent", "System.Void",
-                {kInt, kInt, "System.Boolean"}), el, {&low, &high, &lock_total});
-            r.Invoke(r.Method(ClassOf(r, el), "Execute", "System.Void"), el);
-        }
-    }
+    InjectLockElement(r, entity);
+    configure();
+    return LockEngaged(r, data, floor);
 }
 
 CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -452,7 +629,7 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
     auto& state = *request.state;
     const auto settings = request.settings;
     try {
-        if (!api || api->struct_size < sizeof(*api) || api->api_version != 2)
+        if (!ApiReady(api))
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, &state.cache);
         ResolveEnums(r, state);
@@ -519,28 +696,27 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
                 if (state.camps.count(camp) == 0 && !rare_species) continue;
                 if (alive_state != state.alive) continue;
 
-                // classify
-                std::int32_t special{};
-                try { special = Get<std::int32_t>(r, data, "SpecialTypeParam", kSpecialType); }
-                catch (...) { continue; }   // read failed -> skip (fail-closed)
-                auto category = CategoryOf(state, kind, special, monster_type);
-                if (category == Category::Normal && LooksSpecial(ReadVariantSignals(r, data)))
-                    category = Category::Special;
-                if (category == Category::Normal && IsRareSpecies(PetIdOf(r, data)))
+                // Classify. A missing SpecialTypeParam must not drop the target:
+                // BOSS and rare species do not carry the variant flags at all, and
+                // the old fail-closed skip silently ignored them.
+                const auto signals = ReadVariantSignals(r, data);
+                auto category = CategoryOf(state, kind, signals.special, monster_type);
+                if (category == Category::Normal && (LooksSpecial(signals) || rare_species))
                     category = Category::Special;
 
                 if (!Wanted(category, settings)) {
-                    ReleaseTargetLock(r, data, entity);
+                    ReleaseTargetLock(r, handle, data, entity);
                     LogOnce((static_cast<std::uint64_t>(entity) << 8) | 19,
                         "lock released (category disabled): entity=" + std::to_string(entity));
                     continue;
                 }
                 if (entity <= 0 || EntityDead(r, entity)) continue;
-                LogOnce((static_cast<std::uint64_t>(entity) << 8) | 2,
-                    "target acquired: entity=" + std::to_string(entity) +
-                        " cat=" + std::to_string(static_cast<int>(category)));
-                ApplyTargetLock(r, data, entity, category);
-                live.insert(entity);
+                if (ApplyTargetLock(r, handle, data, entity, category)) {
+                    LogOnce((static_cast<std::uint64_t>(entity) << 8) | 2,
+                        "target acquired: entity=" + std::to_string(entity) +
+                            " cat=" + std::to_string(static_cast<int>(category)));
+                    live.insert(entity);
+                }
             } catch (...) {}
         }
 
@@ -554,7 +730,7 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
                     nullptr, {&id});
                 auto* data = DataOf(r, handle);
                 if (data) {
-                    ReleaseTargetLock(r, data, entity);
+                    ReleaseTargetLock(r, handle, data, entity);
                     LogOnce((static_cast<std::uint64_t>(entity) << 8) | 19,
                         "lock released (stale): entity=" + std::to_string(entity));
                 }
@@ -577,23 +753,18 @@ CabbirdStatusV1 CABBIRD_CALL LockPass(void* raw, const CabbirdIl2CppApiV2* api) 
 CabbirdStatusV1 CABBIRD_CALL ReleaseAll(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& state = *static_cast<State*>(raw);
     try {
-        if (!api || api->struct_size < sizeof(*api) || api->api_version != 2)
+        if (!ApiReady(api))
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, &state.cache);
-        auto* elementSystem = r.Class("Lens.Gameplay.Modules.BigWorld.AliveElementSystem");
         for (const auto entity : state.held) {
             try {
                 auto id = entity;
-                if (elementSystem != nullptr) {
-                    auto* release = r.Method(elementSystem, "FreeElementByConfigID",
-                        "System.Void", {"System.Int32", "System.Int32"}, true);
-                    std::int32_t cfg = kTargetLockConfigId, who = id;
-                    r.Invoke(release, nullptr, {&cfg, &who});
-                }
                 auto* handle = r.Invoke(r.Method(kManager, "GetEntity", kHandle, {kInt}, true),
                     nullptr, {&id});
                 auto* data = DataOf(r, handle);
-                if (data) ReleaseTargetLock(r, data, id);
+                // ReleaseTargetLock owns the single config-scoped free; calling it
+                // here as well used to run FreeElementByConfigID twice per target.
+                if (data) ReleaseTargetLock(r, handle, data, id);
             } catch (...) {}
         }
         state.held.clear();
@@ -741,6 +912,14 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         g_reported_enabled = false;
         g_next_pass = {};
         g_status.clear();
+        {
+            std::scoped_lock guard(g_log_mutex);
+            g_logged.clear();
+        }
+        {
+            std::scoped_lock guard(g_inject_cooldown_mutex);
+            g_inject_cooldown.clear();
+        }
         CabbirdGenerationHandleV1 registration{};
         auto status = g_config->register_schema(g_config->user, StringView(kSettingsId), 1,
             Bytes(kSchema), &registration);
@@ -781,7 +960,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void*, std::uint32_t) {
         }
         if (!g_hotkeys.Stop()) ok = false;
         if (!g_save.Flush()) ok = false;
-        if (!g_state.held.empty()) ok = false;
+        // Read the atomic counter: g_state.held belongs to the game thread.
+        if (g_locked.load(std::memory_order_relaxed) != 0) ok = false;
         return ok ? Success() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -794,6 +974,14 @@ void CABBIRD_CALL Unload(void*) {
         g_text = {};
         g_status.clear();
         g_state = {};
+        {
+            std::scoped_lock guard(g_log_mutex);
+            g_logged.clear();
+        }
+        {
+            std::scoped_lock guard(g_inject_cooldown_mutex);
+            g_inject_cooldown.clear();
+        }
     } catch (...) {}
 }
 
@@ -833,7 +1021,9 @@ void CABBIRD_CALL Update(void*, double) {
 
 void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
     try {
-        if (!ui || !g_running.load()) return;
+        if (!ui || ui->struct_size < sizeof(*ui) || !ui->begin_window || !ui->end_window ||
+            !ui->checkbox || !ui->text || !g_running.load())
+            return;
         const auto title = g_text.Label("window.title", "Keep One HP", "keep-one-hp");
         int open = 1;
         const cabbird::sdk::UiWindow window(ui, title, &open);
@@ -854,9 +1044,9 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
         };
         toggle("settings.enabled", "Enabled", edited.enabled, "keep-one-hp-enabled");
         toggle("settings.boss", "BOSS lock 1%", edited.boss, "keep-one-hp-boss");
-        toggle("settings.rare", "Special Kibo lock 1% (rare / flash / color / starry)",
+        toggle("settings.rare", "Special Kibo lock at 1 HP (rare / flash / color / starry)",
             edited.rare, "keep-one-hp-rare");
-        toggle("settings.normal", "Normal Kibo lock 1%", edited.normal, "keep-one-hp-normal");
+        toggle("settings.normal", "Normal Kibo lock at 1 HP", edited.normal, "keep-one-hp-normal");
 
         const std::string locked_text = std::to_string(g_locked.load());
         const std::string_view locked_values[]{locked_text};
