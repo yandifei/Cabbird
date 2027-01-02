@@ -834,6 +834,7 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 关闭窗口内的开关、停用插件或卸载都会立即释放全部锁。
 
 窗口提供启用与三个分类开关，分别为 BOSS、特殊奇波（稀有 / 闪光 / 异色 / 星彩）与普通奇波，默认全部关闭。
+「普通奇波」是兜底开关，勾选后同时覆盖特殊奇波；只想锁特殊奇波而不锁普通奇波时用「特殊奇波」开关。
 BOSS 按 `EEntityType.KiBoBoss` 或 `EMonsterType.BOSS` 判定；特殊奇波读取 `MonsterData.SpecialTypeParam`
 （`EMonsterSpecialType`）、`IsFlash`、`ColorfulId` 与 `SpecialParam`，稀有物种（星云伊欧、绒心布里尼）按 `petId` 识别。
 字段不可用时按普通奇波处理，不影响其余目标。开关会持久化，快捷键绑定也保存在插件配置里，

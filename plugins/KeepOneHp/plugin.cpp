@@ -331,7 +331,10 @@ struct CategoryPolicy { bool enabled; std::int32_t floor; };
 CategoryPolicy PolicyFor(Category category, const Settings& settings) {
     switch (category) {
         case Category::Boss:    return {settings.boss   != 0, kBossFloor};
-        case Category::Special: return {settings.rare   != 0, kFloor};
+        // "Normal Kibo" is the catch-all: it also covers special Kibo, so a user
+        // who only wants "everything that is not a BOSS" needs one switch. The
+        // special switch still lets them lock specials while normals stay free.
+        case Category::Special: return {settings.rare != 0 || settings.normal != 0, kFloor};
         case Category::Normal:  return {settings.normal != 0, kFloor};
     }
     return {false, kFloor};
@@ -1046,7 +1049,8 @@ void CABBIRD_CALL Draw(void*, const CabbirdUiServiceV1* ui) {
         toggle("settings.boss", "BOSS lock 1%", edited.boss, "keep-one-hp-boss");
         toggle("settings.rare", "Special Kibo lock at 1 HP (rare / flash / color / starry)",
             edited.rare, "keep-one-hp-rare");
-        toggle("settings.normal", "Normal Kibo lock at 1 HP", edited.normal, "keep-one-hp-normal");
+        toggle("settings.normal", "Normal Kibo lock at 1 HP (includes special Kibo)",
+            edited.normal, "keep-one-hp-normal");
 
         const std::string locked_text = std::to_string(g_locked.load());
         const std::string_view locked_values[]{locked_text};

@@ -7,7 +7,7 @@
     "settings.enabled": "啟用",
     "settings.boss": "BOSS 鎖血 1%",
     "settings.rare": "特殊奇波鎖 1 滴血(稀有/閃光/異色/星彩)",
-    "settings.normal": "普通奇波鎖 1 滴血",
+    "settings.normal": "普通奇波鎖 1 滴血(含特殊奇波)",
     "status.locked": "已鎖定的怪物：{0}",
     "status.failed": "鎖定流程失敗：{0}",
     "status.failed-hint": "鎖定流程失敗，詳情見日誌",

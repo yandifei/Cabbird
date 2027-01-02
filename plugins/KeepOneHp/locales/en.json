@@ -7,7 +7,7 @@
     "settings.enabled": "Enabled",
     "settings.boss": "BOSS lock 1%",
     "settings.rare": "Special Kibo lock at 1 HP (rare / flash / color / starry)",
-    "settings.normal": "Normal Kibo lock at 1 HP",
+    "settings.normal": "Normal Kibo lock at 1 HP (includes special Kibo)",
     "status.locked": "Locked monsters: {0}",
     "status.failed": "Lock pass failed: {0}",
     "status.failed-hint": "Lock pass failed, see the log",
